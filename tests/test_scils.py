@@ -13,8 +13,7 @@ import imzy
 from imzy import SCiLSReader, get_reader
 from imzy._readers.scils import decode_mz, decode_spot_indices, is_scils, parse_length_prefixed, read_slx_metadata
 from imzy._readers.scils._scils import _SPECTRA_CHUNK
-
-from .utilities import (
+from imzy.testing import (
     SyntheticSCiLS,
     encode_length_prefixed,
     encode_mz,
