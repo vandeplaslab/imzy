@@ -35,6 +35,12 @@ Other relevant datasets: `Registrations/<i>/OriginalCoordinates` (2, n_spots) in
 `Registrations/<i>/Rasters/<r>/PixelToWorld` (4, 4; pixel size in micrometers), `MeasurementRasterIndices` (raster index
 of each spot) and `SpectraGroup/Normalizations/<id>/{Values,TargetValue}` where `Values = TIC / TargetValue`.
 
+Regions are stored as a tree of HDF5 groups (`type` attribute `Region`) inside `Regions/`. The `Regions` group itself is
+the root region and holds every spot; its children are the regions of each imported dataset, whose children are the
+regions drawn by the user (which can be nested further). Each region has `name` and `Color` (hex) attributes, a
+`SpotList` dataset with the sorted (global) indices of its spots and the outline in `PolygonPoints`/`PolygonOffsets`
+(world coordinates, micrometers).
+
 Note
 ----
 The ion images reflect the processed peak list that SCiLS stored on its global m/z axis (quantized to the axis spacing,
@@ -51,6 +57,7 @@ import typing as ty
 import warnings
 import zlib
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -177,6 +184,39 @@ def _attr(attrs: ty.Mapping[str, ty.Any], key: str, default: ty.Any = None) -> t
     return item.decode("utf-8", errors="replace") if isinstance(item, bytes) else item
 
 
+@dataclass(frozen=True)
+class SCiLSRegion:
+    """Region (a selection of spots) defined in SCiLS Lab.
+
+    Attributes
+    ----------
+    id : str
+        Identifier (UUID) of the region, unique within the file.
+    name : str
+        Name of the region, as shown in SCiLS Lab.
+    parent_id : str, optional
+        Identifier of the parent region, `None` for top-level regions (the regions of each imported dataset).
+    path : tuple of str
+        Names of the regions from the top-level region down to (and including) this region.
+    color : str
+        Color of the region as a hex string, e.g. `#993333`.
+    n_spots : int
+        Number of spots in the region, across all rasters.
+    """
+
+    id: str
+    name: str
+    parent_id: str | None
+    path: tuple[str, ...]
+    color: str
+    n_spots: int
+
+    @property
+    def depth(self) -> int:
+        """Depth of the region in the tree, 1 for the top-level regions."""
+        return len(self.path)
+
+
 class SCiLSReader(BaseReader):
     """Reader for SCiLS Lab `.sbd`/`.slx` datasets.
 
@@ -201,6 +241,7 @@ class SCiLSReader(BaseReader):
         super().__init__(sbd_path, auto_profile=auto_profile)
         self.slx_path = slx_path
         self.roi = None if roi in (None, "None") else int(roi)  # type: ignore[call-overload]
+        self._regions: dict[str, tuple[SCiLSRegion, str]] | None = None
         self._init()
 
     # ------------------------------------------------------------------------------------------------------------
@@ -390,6 +431,62 @@ class SCiLSReader(BaseReader):
                 return str(source["polarity"])
         polarity = self._source_attributes.get("Source/Polarity")
         return str(polarity) if polarity else None
+
+    # ------------------------------------------------------------------------------------------------------------
+    # regions
+    # ------------------------------------------------------------------------------------------------------------
+    def _read_regions(self) -> dict[str, tuple[SCiLSRegion, str]]:
+        """Walk the region tree and return `{id: (region, HDF5 path)}`; the root region (all spots) is excluded."""
+        regions: dict[str, tuple[SCiLSRegion, str]] = {}
+
+        def _walk(group: ty.Any, parent_id: str | None, parent_path: tuple[str, ...]) -> None:
+            for key in group:
+                child = group[key]
+                if not hasattr(child, "attrs") or _attr(child.attrs, "type") != "Region":
+                    continue
+                name = str(_attr(child.attrs, "name", key))
+                path = (*parent_path, name)
+                n_spots = int(child["SpotList"].shape[0]) if "SpotList" in child else 0
+                region = SCiLSRegion(key, name, parent_id, path, str(_attr(child.attrs, "Color", "")), n_spots)
+                regions[key] = (region, child.name)
+                _walk(child, key, path)
+
+        with self._open() as f:
+            if "Regions" in f:
+                _walk(f["Regions"], None, ())
+        return regions
+
+    @property
+    def regions(self) -> list[SCiLSRegion]:
+        """Regions defined in SCiLS Lab, parents before their children. The root region (all spots) is excluded."""
+        if self._regions is None:
+            self._regions = self._read_regions()
+        return [region for region, _ in self._regions.values()]
+
+    def get_region_mask(self, region: SCiLSRegion | str) -> np.ndarray:
+        """Return a boolean array that marks the pixels of the reader that belong to the region.
+
+        Parameters
+        ----------
+        region : SCiLSRegion or str
+            Region or its identifier, see `regions`.
+
+        Returns
+        -------
+        np.ndarray
+            Boolean array with one value per pixel, in the same order as the pixels of the reader (i.e. restricted to
+            the selected raster, if any).
+        """
+        region_id = region.id if isinstance(region, SCiLSRegion) else str(region)
+        if self._regions is None:
+            self._regions = self._read_regions()
+        if region_id not in self._regions:
+            raise KeyError(f"Region '{region_id}' was not found.")
+        _, h5_path = self._regions[region_id]
+        with self._open() as f:
+            group = f[h5_path]
+            spots = group["SpotList"][:].astype(np.int64) if "SpotList" in group else np.empty(0, dtype=np.int64)
+        return np.isin(self._spots, spots)
 
     # ------------------------------------------------------------------------------------------------------------
     # normalizations

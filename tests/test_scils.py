@@ -246,6 +246,45 @@ def test_rois(tmp_path: Path) -> None:
         SCiLSReader(data.sbd_path, roi=5)
 
 
+# --- regions ----------------------------------------------------------------------------------------------------------
+def test_regions(tmp_path: Path) -> None:
+    tumor, core, normal = np.arange(0, 200), np.arange(50, 100), np.arange(300, 420)
+    data = write_synthetic_scils(
+        tmp_path, name="sample", n_rasters=2, regions={"tumor": tumor, "tumor/core": core, "normal": normal}
+    )
+    r = SCiLSReader(data.sbd_path)
+    regions = {region.name: region for region in r.regions}
+    assert [region.name for region in r.regions] == ["sample", "tumor", "core", "normal"]  # parents first
+    assert regions["sample"].parent_id is None and regions["sample"].depth == 1
+    assert regions["sample"].n_spots == r.n_pixels
+    assert regions["core"].parent_id == regions["tumor"].id
+    assert regions["core"].path == ("sample", "tumor", "core") and regions["core"].depth == 3
+    assert regions["tumor"].n_spots == len(tumor) and regions["tumor"].color.startswith("#")
+
+    np.testing.assert_array_equal(np.flatnonzero(r.get_region_mask(regions["core"])), core)
+    np.testing.assert_array_equal(np.flatnonzero(r.get_region_mask(regions["normal"].id)), normal)
+    assert r.get_region_mask(regions["sample"]).all()
+    with pytest.raises(KeyError, match="was not found"):
+        r.get_region_mask("missing")
+
+    # with a raster selected, the mask covers the pixels of that raster only
+    for roi in (0, 1):
+        rr = SCiLSReader(data.sbd_path, roi=roi)
+        spots = np.flatnonzero(data.rasters == roi)
+        expected = np.isin(spots, tumor)
+        mask = rr.get_region_mask(regions["tumor"].id)
+        assert mask.shape == (rr.n_pixels,)
+        np.testing.assert_array_equal(mask, expected)
+
+
+def test_regions_missing(tmp_path: Path) -> None:
+    data = write_synthetic_scils(tmp_path)
+    h5py = pytest.importorskip("h5py")
+    with h5py.File(data.sbd_path, "a") as f:
+        del f["Regions"]
+    assert SCiLSReader(data.sbd_path).regions == []
+
+
 # --- robustness -------------------------------------------------------------------------------------------------------
 def test_open_falls_back_for_flagged_files(synthetic: SyntheticSCiLS, monkeypatch: pytest.MonkeyPatch) -> None:
     """SCiLS/HDFView can leave the 'open for write' flag set, which makes a plain read-only open fail."""
@@ -466,6 +505,7 @@ def test_real_file() -> None:
     np.testing.assert_allclose(full, r.get_tic(), rtol=1e-4)
     image = r.get_ion_image(r.mz_axis[len(r.mz_axis) // 2], ppm=20)
     assert image.shape == r.image_shape and image.min() >= 0
+    assert r.regions and all(r.get_region_mask(region).sum() == region.n_spots for region in r.regions)
 
 
 @pytest.mark.skipif(not os.environ.get("SCILS_TEST_FILE"), reason="Set SCILS_TEST_FILE to run against a real dataset.")

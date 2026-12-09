@@ -6,6 +6,7 @@ These writers depend on optional packages (e.g. `h5py`) which are imported lazil
 from __future__ import annotations
 
 import struct
+import typing as ty
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,6 +67,14 @@ def encode_length_prefixed(items: dict[str, str]) -> str:
     return "".join(f"{len(k.encode())}:{k}{len(v.encode())}:{v}" for k, v in items.items())
 
 
+def _write_region(group: ty.Any, name: str, color: str, spots: np.ndarray) -> None:
+    """Write the attributes and spot list of a SCiLS region."""
+    group.attrs["name"] = np.array([name.encode()])
+    group.attrs["type"] = np.array([b"Region"])
+    group.attrs["Color"] = np.array([color.encode()])
+    group.create_dataset("SpotList", data=np.unique(spots).astype(np.uint64))
+
+
 def write_synthetic_scils(
     directory: Path,
     name: str = "synthetic",
@@ -73,8 +82,14 @@ def write_synthetic_scils(
     with_tic_normalization: bool = True,
     seed: int = 0,
     empty_spots: tuple[int, ...] = (),
+    regions: dict[str, np.ndarray] | None = None,
 ) -> SyntheticSCiLS:
-    """Write a small SCiLS .sbd (HDF5) + .slx (SQLite) pair with random sparse data on an irregular grid."""
+    """Write a small SCiLS .sbd (HDF5) + .slx (SQLite) pair with random sparse data on an irregular grid.
+
+    The file always holds the root region (all spots) and one top-level region for the dataset (called `name`, with
+    the id `aaaa`). `regions` adds user regions below it: keys are names, where `/` separates nested regions (e.g.
+    `tumor/core`, whose parent `tumor` must be given as well), and values are the (global) spot indices.
+    """
     import sqlite3
 
     import h5py
@@ -171,8 +186,17 @@ def write_synthetic_scils(
             matrix = np.eye(4)
             matrix[0, 0], matrix[1, 1] = 10.0, -10.0
             registration.create_dataset(f"Rasters/{r}/PixelToWorld", data=matrix)
-        region = f.create_group("Regions/aaaa")
-        region.attrs["Source/Polarity"] = np.array([b"negative"])
+        root = f.create_group("Regions")
+        _write_region(root, "Regions", "#ff0000", np.arange(n_spots))
+        dataset_region = root.create_group("aaaa")
+        _write_region(dataset_region, name, "#1f78b4", np.arange(n_spots))
+        dataset_region.attrs["Source/Polarity"] = np.array([b"negative"])
+        groups = {"": dataset_region}
+        for index, (region_path, spots) in enumerate((regions or {}).items()):
+            parent, _, region_name = region_path.rpartition("/")
+            group = groups[parent].create_group(f"{index:08x}-0000-4000-8000-000000000000")
+            _write_region(group, region_name, f"#{(index * 0x3355AA) % 0xFFFFFF:06x}", np.asarray(spots))
+            groups[region_path] = group
 
     slx_path = directory / f"{name}.slx"
     conn = sqlite3.connect(slx_path)
