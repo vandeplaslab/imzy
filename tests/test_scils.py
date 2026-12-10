@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import typing as ty
 import zlib
 from pathlib import Path
 
@@ -11,14 +12,21 @@ import pytest
 
 import imzy
 from imzy import SCiLSReader, get_reader
-from imzy._readers.scils import decode_mz, decode_spot_indices, is_scils, parse_length_prefixed, read_slx_metadata
+from imzy._readers.scils import (
+    _scils,
+    decode_mz,
+    decode_spot_indices,
+    is_scils,
+    parse_length_prefixed,
+    read_slx_metadata,
+)
 from imzy._readers.scils._scils import _SPECTRA_CHUNK
-
-from .utilities import (
+from imzy.testing import (
     SyntheticSCiLS,
     encode_length_prefixed,
     encode_mz,
     encode_spot_indices,
+    get_region_outline,
     write_synthetic_scils,
 )
 
@@ -52,6 +60,49 @@ def test_decode_single_spot() -> None:
 def test_decode_spot_indices_wrong_size() -> None:
     with pytest.raises(ValueError, match="Unexpected size"):
         decode_spot_indices(zlib.compress(b"\x00" * 7), 2)
+
+
+@pytest.fixture()
+def zstd_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> ty.Iterator[ty.Any]:
+    """Make the reader use a single zstd library (`None`: none is available)."""
+    backend = request.param
+    module = pytest.importorskip(backend) if backend else None
+    monkeypatch.setattr(_scils, "_ZSTD_MODULES", (backend,) if backend else ())
+    _scils._get_zstd_decompressor_factory.cache_clear()
+    yield module
+    _scils._get_zstd_decompressor_factory.cache_clear()
+
+
+def _to_zstd(block: bytes, module: ty.Any) -> bytes:
+    """Re-compress the zlib stream of a block with zstd (as SCiLS Lab 14 does), keeping the bytes that follow it."""
+    decompressor = zlib.decompressobj()
+    data = decompressor.decompress(block)
+    return module.compress(data) + decompressor.unused_data
+
+
+@pytest.mark.parametrize("zstd_backend", ["compression.zstd", "backports.zstd", "pyzstd", "zstandard"], indirect=True)
+def test_decode_zstd_blocks(zstd_backend: ty.Any) -> None:
+    spots = np.cumsum(np.random.default_rng(0).integers(1, 300, size=50))
+    block = _to_zstd(encode_spot_indices(spots) + b"\x02", zstd_backend)  # SCiLS appends the element width
+    np.testing.assert_array_equal(decode_spot_indices(block, len(spots)), spots)
+    mz = np.array([400.0, 400.5, 700.123])
+    np.testing.assert_allclose(decode_mz(_to_zstd(encode_mz(mz), zstd_backend), 3), mz, atol=1e-6)
+
+
+@pytest.mark.parametrize("zstd_backend", [None], indirect=True)
+def test_decode_zstd_without_library(zstd_backend: None) -> None:
+    with pytest.raises(ImportError, match="zstd compression"):
+        decode_spot_indices(b"\x28\xb5\x2f\xfd" + b"\x00" * 8, 2)
+
+
+@pytest.mark.parametrize("zstd_backend", ["compression.zstd", "backports.zstd", "pyzstd", "zstandard"], indirect=True)
+def test_decode_truncated_blocks(zstd_backend: ty.Any) -> None:
+    spots = np.arange(0, 4000, 3)
+    for block in (encode_spot_indices(spots), _to_zstd(encode_spot_indices(spots), zstd_backend)):
+        with pytest.raises(ValueError, match="Incomplete"):
+            decode_spot_indices(block[: len(block) // 2], len(spots))
+    with pytest.raises(ValueError, match="Incomplete"):
+        decode_mz(encode_mz(np.array([400.0, 401.0]))[:6], 2)
 
 
 # --- SLX --------------------------------------------------------------------------------------------------------------
@@ -245,6 +296,94 @@ def test_rois(tmp_path: Path) -> None:
         assert r._get_reader_kwargs() == {"roi": roi}
     with pytest.raises(ValueError, match="ROI 5 was not found"):
         SCiLSReader(data.sbd_path, roi=5)
+
+
+# --- regions ----------------------------------------------------------------------------------------------------------
+def test_regions(tmp_path: Path) -> None:
+    tumor, core, normal = np.arange(0, 200), np.arange(50, 100), np.arange(300, 420)
+    data = write_synthetic_scils(
+        tmp_path, name="sample", n_rasters=2, regions={"tumor": tumor, "tumor/core": core, "normal": normal}
+    )
+    r = SCiLSReader(data.sbd_path)
+    regions = {region.name: region for region in r.regions}
+    assert [region.name for region in r.regions] == ["sample", "tumor", "core", "normal"]  # parents first
+    assert regions["sample"].parent_id is None and regions["sample"].depth == 1
+    assert regions["sample"].n_spots == r.n_pixels
+    assert regions["core"].parent_id == regions["tumor"].id
+    assert regions["core"].path == ("sample", "tumor", "core") and regions["core"].depth == 3
+    assert regions["tumor"].n_spots == len(tumor) and regions["tumor"].color.startswith("#")
+
+    np.testing.assert_array_equal(np.flatnonzero(r.get_region_mask(regions["core"])), core)
+    np.testing.assert_array_equal(np.flatnonzero(r.get_region_mask(regions["normal"].id)), normal)
+    assert r.get_region_mask(regions["sample"]).all()
+    with pytest.raises(KeyError, match="was not found"):
+        r.get_region_mask("missing")
+
+    # with a raster selected, the mask covers the pixels of that raster only
+    for roi in (0, 1):
+        rr = SCiLSReader(data.sbd_path, roi=roi)
+        spots = np.flatnonzero(data.rasters == roi)
+        expected = np.isin(spots, tumor)
+        mask = rr.get_region_mask(regions["tumor"].id)
+        assert mask.shape == (rr.n_pixels,)
+        np.testing.assert_array_equal(mask, expected)
+
+
+def test_region_polygons(tmp_path: Path) -> None:
+    across, first = np.r_[0:10, 300:310], np.arange(20, 40)
+    data = write_synthetic_scils(tmp_path, n_rasters=2, regions={"across": across, "first": first})
+    regions = {region.name: region for region in SCiLSReader(data.sbd_path).regions}
+    with pytest.raises(ValueError, match="single raster"):
+        SCiLSReader(data.sbd_path).get_region_polygons(regions["across"])
+
+    for roi in (0, 1):
+        r = SCiLSReader(data.sbd_path, roi=roi)
+        # a region that spans both rasters has one polygon in each raster
+        (polygon,) = r.get_region_polygons(regions["across"])
+        np.testing.assert_allclose(polygon, get_region_outline(across, data.x, data.y, data.rasters, roi))
+        xy = r._xyz_coordinates[r.get_region_mask(regions["across"]), :2]
+        assert np.all(polygon.min(axis=0) < xy.min(axis=0)) and np.all(polygon.max(axis=0) > xy.max(axis=0))
+    assert len(SCiLSReader(data.sbd_path, roi=0).get_region_polygons(regions["first"])) == 1
+    assert SCiLSReader(data.sbd_path, roi=1).get_region_polygons(regions["first"]) == []  # no pixels in raster 1
+    assert SCiLSReader(data.sbd_path, roi=0).get_region_polygons(regions["synthetic"]) == []  # no outline
+
+
+def test_region_polygons_adjacent_rasters(tmp_path: Path) -> None:
+    """The synthetic rasters are next to each other, so a region along the shared edge maps close to both rasters."""
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    data = write_synthetic_scils(probe, n_rasters=2)
+    px = np.zeros(len(data.x), dtype=int)
+    for raster in (0, 1):
+        in_raster = data.rasters == raster
+        px[in_raster] = data.x[in_raster] - data.x[in_raster].min()
+    edge = np.flatnonzero(((data.rasters == 0) & (px >= 27)) | ((data.rasters == 1) & (px <= 2)))
+    data = write_synthetic_scils(tmp_path, n_rasters=2, regions={"edge": edge})
+
+    for roi in (0, 1):
+        r = SCiLSReader(data.sbd_path, roi=roi)
+        region = next(region for region in r.regions if region.name == "edge")
+        mask = r.get_region_mask(region)
+        (polygon,) = r.get_region_polygons(region, mask=mask)  # the polygon of the other raster is not returned
+        np.testing.assert_allclose(polygon, get_region_outline(edge, data.x, data.y, data.rasters, roi))
+        with pytest.raises(ValueError, match="pixels"):
+            r.get_region_polygons(region, mask=mask[:-1])
+
+
+def test_region_polygons_single_raster(tmp_path: Path) -> None:
+    spots = np.arange(30, 60)
+    data = write_synthetic_scils(tmp_path, regions={"tumor": spots})
+    r = SCiLSReader(data.sbd_path)
+    (polygon,) = r.get_region_polygons(next(region for region in r.regions if region.name == "tumor"))
+    np.testing.assert_allclose(polygon, get_region_outline(spots, data.x, data.y, data.rasters, 0))
+
+
+def test_regions_missing(tmp_path: Path) -> None:
+    data = write_synthetic_scils(tmp_path)
+    h5py = pytest.importorskip("h5py")
+    with h5py.File(data.sbd_path, "a") as f:
+        del f["Regions"]
+    assert SCiLSReader(data.sbd_path).regions == []
 
 
 # --- robustness -------------------------------------------------------------------------------------------------------
@@ -467,6 +606,36 @@ def test_real_file() -> None:
     np.testing.assert_allclose(full, r.get_tic(), rtol=1e-4)
     image = r.get_ion_image(r.mz_axis[len(r.mz_axis) // 2], ppm=20)
     assert image.shape == r.image_shape and image.min() >= 0
+    assert r.regions and all(r.get_region_mask(region).sum() == region.n_spots for region in r.regions)
+
+    # each polygon of an outline covers pixels of its region (which fails when polygons are split at the wrong vertex)
+    # and together they cover the region
+    for roi in r.rois:
+        rr = SCiLSReader(os.environ["SCILS_TEST_FILE"], roi=roi)
+        xy = rr._xyz_coordinates[:, :2]
+        for region in rr.regions:
+            mask = rr.get_region_mask(region)
+            polygons = rr.get_region_polygons(region, mask=mask)
+            if not mask.any():
+                assert polygons == []
+                continue
+            covered = np.zeros_like(mask)
+            for polygon in polygons:
+                inside = _points_in_polygon(xy, polygon)
+                assert (inside & mask).sum() >= 0.98 * inside.sum(), region
+                covered |= inside
+            assert (covered & mask).sum() >= 0.98 * mask.sum(), region
+
+
+def _points_in_polygon(points: np.ndarray, polygon: np.ndarray) -> np.ndarray:
+    """Return which points lie inside a polygon (even-odd rule)."""
+    x, y = points[:, 0], points[:, 1]
+    inside = np.zeros(len(points), dtype=bool)
+    for (x0, y0), (x1, y1) in zip(polygon, np.roll(polygon, -1, axis=0), strict=True):
+        crosses = (y0 > y) != (y1 > y)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            inside ^= crosses & (x < x0 + (y - y0) * (x1 - x0) / (y1 - y0))
+    return inside
 
 
 @pytest.mark.skipif(not os.environ.get("SCILS_TEST_FILE"), reason="Set SCILS_TEST_FILE to run against a real dataset.")
