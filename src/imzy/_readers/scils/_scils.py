@@ -19,10 +19,11 @@ twice:
   Spot `s` owns bytes `mzOffsets[s]:mzOffsets[s+1]` of `compressedMz` and floats
   `intensityOffsets[s]:intensityOffsets[s+1]` of `intensities`, ordered by ascending m/z.
 
-Both `compressedImageSpots` and `compressedMz` consist of independent zlib streams, one per bin/spot. Once
-decompressed, a stream holds `n` unsigned integers (`n` = number of spots in the bin / peaks in the spot) that are
-delta-encoded and stored as byte-planes (all least-significant bytes first, i.e. the array is transposed). Decoding is:
-`zlib` -> reshape to `(width, n)` -> transpose -> view as `uint{8 * width}` -> `cumsum`.
+Both `compressedImageSpots` and `compressedMz` consist of independent zlib streams (zstd since SCiLS Lab 14), one per
+bin/spot. Once decompressed, a stream holds `n` unsigned integers (`n` = number of spots in the bin / peaks in the spot)
+that are delta-encoded and stored as byte-planes (all least-significant bytes first, i.e. the array is transposed).
+Decoding is: decompress -> reshape to `(width, n)` -> transpose -> view as `uint{8 * width}` -> `cumsum`. Reading zstd
+streams requires Python 3.14+ or one of the `backports.zstd`, `pyzstd` or `zstandard` packages.
 
 - Image-major: the element width is `len(data) // n` (1 - 8 bytes) and the result is the sorted spot indices. The
   intensities pair one-to-one with these spot indices.
@@ -38,8 +39,10 @@ of each spot) and `SpectraGroup/Normalizations/<id>/{Values,TargetValue}` where 
 Regions are stored as a tree of HDF5 groups (`type` attribute `Region`) inside `Regions/`. The `Regions` group itself is
 the root region and holds every spot; its children are the regions of each imported dataset, whose children are the
 regions drawn by the user (which can be nested further). Each region has `name` and `Color` (hex) attributes, a
-`SpotList` dataset with the sorted (global) indices of its spots and the outline in `PolygonPoints`/`PolygonOffsets`
-(world coordinates, micrometers).
+`SpotList` dataset with the sorted (global) indices of its spots and the outline in `PolygonPoints`/`PolygonOffsets`.
+`PolygonPoints` is a flat array of `x, y` world coordinates (micrometers) and `PolygonOffsets` holds the index (into
+that flat array) at which each polygon starts; a region that spans two rasters has (at least) one polygon in each.
+Inverting `PixelToWorld` of a raster maps world coordinates to the zero-based pixel grid of that raster.
 
 Note
 ----
@@ -52,12 +55,14 @@ open fail. The file is then re-opened in SWMR read mode, which never modifies th
 
 from __future__ import annotations
 
+import importlib
 import struct
 import typing as ty
 import warnings
 import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -81,6 +86,8 @@ _NORMALIZATION_ALIASES = {
 _SHORT_NORMALIZATION_NAMES = {"total ion count": "TIC", "root mean square": "RMS"}
 _MZ_TRAILER = struct.Struct("<Bdd")  # element width, scale, first m/z
 _SPECTRA_CHUNK = 256  # number of spectra that are read from the file at once
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_ZSTD_MODULES = ("compression.zstd", "backports.zstd", "pyzstd", "zstandard")  # in order of preference
 
 
 def _find_sibling(path: Path, suffix: str) -> Path | None:
@@ -119,6 +126,32 @@ def is_scils(path: PathLike) -> bool:
         return False
 
 
+@cache
+def _get_zstd_decompressor_factory() -> ty.Callable[[], ty.Any]:
+    """Return a callable that creates a zstd decompressor (with `decompress`, `eof` and `unused_data`)."""
+    for name in _ZSTD_MODULES:
+        try:
+            module = importlib.import_module(name)
+        except ImportError:
+            continue
+        if name == "zstandard":
+            return lambda: module.ZstdDecompressor().decompressobj()
+        return module.ZstdDecompressor  # type: ignore[no-any-return]
+    raise ImportError(
+        "This SCiLS Lab file uses zstd compression (SCiLS Lab 14 and newer). Reading it requires Python 3.14+ or"
+        " one of the 'backports.zstd', 'pyzstd' or 'zstandard' packages."
+    )
+
+
+def _decompress(raw: bytes) -> tuple[bytes, bytes]:
+    """Decompress a zlib or zstd stream and return the data and the bytes that follow the stream."""
+    decompressor = _get_zstd_decompressor_factory()() if raw[:4] == _ZSTD_MAGIC else zlib.decompressobj()
+    data = decompressor.decompress(raw)
+    if not decompressor.eof:
+        raise ValueError(f"Incomplete compressed SCiLS block ({len(raw)} bytes).")
+    return data, decompressor.unused_data
+
+
 def decode_spot_indices(raw: bytes, n: int) -> np.ndarray:
     """Decode the spot indices of a single m/z bin.
 
@@ -129,7 +162,7 @@ def decode_spot_indices(raw: bytes, n: int) -> np.ndarray:
     n : int
         Number of spots in the bin (`imageIntensityOffsets[j + 1] - imageIntensityOffsets[j]`).
     """
-    data = zlib.decompress(raw)
+    data, _ = _decompress(raw)
     width, remainder = divmod(len(data), n)
     if remainder or not 1 <= width <= 8:
         raise ValueError(f"Unexpected size of decompressed SCiLS spot block ({len(data)} bytes for {n} spots).")
@@ -142,16 +175,14 @@ def decode_mz(raw: bytes, n: int) -> np.ndarray:
     Parameters
     ----------
     raw : bytes
-        Compressed bytes of the spectrum, taken from `SpectraGroup/compressedMz`: a zlib stream followed by a 17-byte
-        trailer (element width, scale, first m/z).
+        Compressed bytes of the spectrum, taken from `SpectraGroup/compressedMz`: a zlib (or zstd) stream followed by a
+        17-byte trailer (element width, scale, first m/z).
     n : int
         Number of peaks in the spectrum (`intensityOffsets[s + 1] - intensityOffsets[s]`).
     """
     if n == 0:
         return np.empty(0, dtype=np.float64)
-    decompressor = zlib.decompressobj()
-    data = decompressor.decompress(raw)
-    trailer = decompressor.unused_data
+    data, trailer = _decompress(raw)
     if len(trailer) != _MZ_TRAILER.size:
         raise ValueError(f"Unexpected size of the SCiLS m/z trailer ({len(trailer)} bytes).")
     width, scale, mz0 = _MZ_TRAILER.unpack(trailer)
@@ -202,6 +233,9 @@ class SCiLSRegion:
         Color of the region as a hex string, e.g. `#993333`.
     n_spots : int
         Number of spots in the region, across all rasters.
+    is_dataset : bool
+        Whether SCiLS Lab created the region for an imported dataset (it carries `Source/*` metadata). Projects that
+        combine other SCiLS Lab projects nest the dataset regions of each project below the region of that project.
     """
 
     id: str
@@ -210,6 +244,7 @@ class SCiLSRegion:
     path: tuple[str, ...]
     color: str
     n_spots: int
+    is_dataset: bool = False
 
     @property
     def depth(self) -> int:
@@ -331,13 +366,17 @@ class SCiLSReader(BaseReader):
 
         # pixel size is stored in the pixel -> world (micrometers) matrix of the raster
         self._pixel_size = self._pixel_size_y = 1.0
+        self._pixel_to_world: np.ndarray | None = None  # only set when the pixels of the reader form a single raster
         rasters = registration.get("Rasters", {})
         raster_key = str(self._rois[0] if self.roi is None else self.roi)
+        single_raster = raster_key in rasters and (self.roi is not None or len(self._rois) == 1)
         if raster_key not in rasters and len(rasters):
             raster_key = min(rasters.keys())
         if raster_key in rasters and "PixelToWorld" in rasters[raster_key]:
             matrix = rasters[raster_key]["PixelToWorld"][:]
             self._pixel_size, self._pixel_size_y = float(abs(matrix[0, 0])), float(abs(matrix[1, 1]))
+            if single_raster:
+                self._pixel_to_world = np.asarray(matrix, dtype=np.float64)
         return coordinates
 
     def _init_normalizations(self, f: ty.Any) -> None:
@@ -447,7 +486,10 @@ class SCiLSReader(BaseReader):
                 name = str(_attr(child.attrs, "name", key))
                 path = (*parent_path, name)
                 n_spots = int(child["SpotList"].shape[0]) if "SpotList" in child else 0
-                region = SCiLSRegion(key, name, parent_id, path, str(_attr(child.attrs, "Color", "")), n_spots)
+                is_dataset = any(str(attr).startswith("Source/") for attr in child.attrs)
+                region = SCiLSRegion(
+                    key, name, parent_id, path, str(_attr(child.attrs, "Color", "")), n_spots, is_dataset
+                )
                 regions[key] = (region, child.name)
                 _walk(child, key, path)
 
@@ -477,16 +519,78 @@ class SCiLSReader(BaseReader):
             Boolean array with one value per pixel, in the same order as the pixels of the reader (i.e. restricted to
             the selected raster, if any).
         """
+        with self._open() as f:
+            group = f[self._get_region_h5_path(region)]
+            spots = group["SpotList"][:].astype(np.int64) if "SpotList" in group else np.empty(0, dtype=np.int64)
+        return np.isin(self._spots, spots)
+
+    def get_region_polygons(self, region: SCiLSRegion | str, mask: np.ndarray | None = None) -> list[np.ndarray]:
+        """Return the outline of a region as polygons in the pixel grid of the reader.
+
+        The outline is converted from world coordinates (micrometers) with the pixel -> world matrix of the raster, so
+        pixel centers are at integer coordinates. Only the polygons whose center lies within the extent of the pixels of
+        the region are returned, e.g. regions that span multiple rasters have a polygon in each raster. Holes are not
+        distinguished from other polygons.
+
+        Parameters
+        ----------
+        region : SCiLSRegion or str
+            Region or its identifier, see `regions`.
+        mask : np.ndarray, optional
+            Mask of the region, as returned by `get_region_mask`; read from the file when not given.
+
+        Returns
+        -------
+        list of np.ndarray
+            Polygons of shape (n_vertices, 2) with the `(x, y)` coordinates of their vertices. The polygons are not
+            closed (the first vertex is not repeated). Empty when the region has no pixels or no outline.
+
+        Raises
+        ------
+        ValueError
+            When the reader covers multiple rasters (select one with `roi`), the raster has no pixel -> world matrix or
+            the mask does not match the pixels of the reader.
+        """
+        if self._pixel_to_world is None:
+            raise ValueError("Region outlines require a single raster - select one with the `roi` parameter.")
+        h5_path = self._get_region_h5_path(region)
+        mask = self.get_region_mask(region) if mask is None else np.asarray(mask, dtype=bool)
+        if mask.shape != (self.n_pixels,):
+            raise ValueError(f"The mask has shape {mask.shape} but the reader has {self.n_pixels:,} pixels.")
+        if not mask.any():
+            return []
+        with self._open() as f:
+            group = f[h5_path]
+            if "PolygonPoints" not in group:
+                return []
+            points = group["PolygonPoints"][:].astype(np.float64).reshape(-1, 2)
+            # offsets index the flat array of coordinates, i.e. 2 values per vertex
+            offsets = (
+                group["PolygonOffsets"][:].astype(np.int64) // 2 if "PolygonOffsets" in group else np.zeros(1, int)
+            )
+        world = np.column_stack((points, np.zeros(len(points)), np.ones(len(points))))
+        pixels = (world @ np.linalg.inv(self._pixel_to_world).T)[:, :2]
+
+        # keep the polygons whose center lies within the extent of the pixels of the region; polygons of other rasters
+        # map outside of it, even when the rasters are next to each other
+        xy = self._xyz_coordinates[mask, :2]
+        lo, hi = xy.min(axis=0) - 0.5, xy.max(axis=0) + 0.5
+        polygons = []
+        for start, end in zip(offsets, [*offsets[1:], len(pixels)], strict=True):
+            polygon = pixels[int(start) : int(end)]
+            center = (polygon.min(axis=0) + polygon.max(axis=0)) / 2 if len(polygon) else lo - 1
+            if len(polygon) >= 3 and np.all(center >= lo) and np.all(center <= hi):
+                polygons.append(polygon)
+        return polygons
+
+    def _get_region_h5_path(self, region: SCiLSRegion | str) -> str:
+        """Return the path of the HDF5 group of a region."""
         region_id = region.id if isinstance(region, SCiLSRegion) else str(region)
         if self._regions is None:
             self._regions = self._read_regions()
         if region_id not in self._regions:
             raise KeyError(f"Region '{region_id}' was not found.")
-        _, h5_path = self._regions[region_id]
-        with self._open() as f:
-            group = f[h5_path]
-            spots = group["SpotList"][:].astype(np.int64) if "SpotList" in group else np.empty(0, dtype=np.int64)
-        return np.isin(self._spots, spots)
+        return self._regions[region_id][1]
 
     # ------------------------------------------------------------------------------------------------------------
     # normalizations

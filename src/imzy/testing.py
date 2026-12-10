@@ -18,6 +18,7 @@ __all__ = (
     "encode_length_prefixed",
     "encode_mz",
     "encode_spot_indices",
+    "get_region_outline",
     "write_synthetic_scils",
 )
 
@@ -75,6 +76,42 @@ def _write_region(group: ty.Any, name: str, color: str, spots: np.ndarray) -> No
     group.create_dataset("SpotList", data=np.unique(spots).astype(np.uint64))
 
 
+def get_region_outline(
+    spots: np.ndarray, x: np.ndarray, y: np.ndarray, rasters: np.ndarray, raster: int
+) -> np.ndarray | None:
+    """Return the outline that the synthetic writer stores for a region in a raster: the bounding box of its pixels.
+
+    The vertices are `(x, y)` coordinates in the zero-based pixel grid of the raster, or `None` when the region has no
+    pixels in the raster.
+    """
+    spots = np.asarray(spots, dtype=np.int64)
+    spots = spots[rasters[spots] == raster]
+    if not len(spots):
+        return None
+    in_raster = rasters == raster
+    px, py = x[spots] - x[in_raster].min(), y[spots] - y[in_raster].min()
+    x0, x1, y0, y1 = px.min() - 0.5, px.max() + 0.5, py.min() - 0.5, py.max() + 0.5
+    return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float64)
+
+
+def _write_region_outline(
+    group: ty.Any, spots: np.ndarray, x: np.ndarray, y: np.ndarray, rasters: np.ndarray, matrices: list[np.ndarray]
+) -> None:
+    """Write the outline of a region as world coordinates, with the offset of each polygon in the flat coordinates."""
+    points, offsets = [], []
+    for raster, matrix in enumerate(matrices):
+        polygon = get_region_outline(spots, x, y, rasters, raster)
+        if polygon is None:
+            continue
+        offsets.append(2 * sum(len(p) for p in points))
+        world = np.column_stack((polygon, np.zeros(len(polygon)), np.ones(len(polygon)))) @ matrix.T
+        points.append(world[:, :2])
+    if not points:
+        return
+    group.create_dataset("PolygonPoints", data=np.concatenate(points).ravel())
+    group.create_dataset("PolygonOffsets", data=np.asarray(offsets, dtype=np.uint64))
+
+
 def write_synthetic_scils(
     directory: Path,
     name: str = "synthetic",
@@ -88,7 +125,8 @@ def write_synthetic_scils(
 
     The file always holds the root region (all spots) and one top-level region for the dataset (called `name`, with
     the id `aaaa`). `regions` adds user regions below it: keys are names, where `/` separates nested regions (e.g.
-    `tumor/core`, whose parent `tumor` must be given as well), and values are the (global) spot indices.
+    `tumor/core`, whose parent `tumor` must be given as well), and values are the (global) spot indices. The outline
+    of a user region is the bounding box of its pixels in each raster, see `get_region_outline`.
     """
     import sqlite3
 
@@ -182,10 +220,14 @@ def write_synthetic_scils(
         f.create_dataset("MeasurementRasterIndices", data=rasters.reshape(1, -1).astype(np.int32))
         registration = f.create_group("Registrations/0")
         registration.create_dataset("OriginalCoordinates", data=np.vstack([x, y]).astype(np.uint64))
+        matrices = []
         for r in range(n_rasters):
             matrix = np.eye(4)
             matrix[0, 0], matrix[1, 1] = 10.0, -10.0
+            # origin of the raster in world coordinates; rasters (30 pixels of 10 um wide) are placed next to each other
+            matrix[0, 3], matrix[1, 3] = 50.0 + 300.0 * r, 1500.0
             registration.create_dataset(f"Rasters/{r}/PixelToWorld", data=matrix)
+            matrices.append(matrix)
         root = f.create_group("Regions")
         _write_region(root, "Regions", "#ff0000", np.arange(n_spots))
         dataset_region = root.create_group("aaaa")
@@ -196,6 +238,7 @@ def write_synthetic_scils(
             parent, _, region_name = region_path.rpartition("/")
             group = groups[parent].create_group(f"{index:08x}-0000-4000-8000-000000000000")
             _write_region(group, region_name, f"#{(index * 0x3355AA) % 0xFFFFFF:06x}", np.asarray(spots))
+            _write_region_outline(group, np.asarray(spots), x, y, rasters, matrices)
             groups[region_path] = group
 
     slx_path = directory / f"{name}.slx"
