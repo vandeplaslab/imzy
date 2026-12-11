@@ -50,6 +50,24 @@ when available, otherwise using those defaults. Supply `mz_dtype` and `intensity
 Metadata overrides include `polarity` on the manual writer and `pixel_size` / `image_shape` on both interfaces.
 See the [writer reference](api.md#writers) for the full signatures.
 
+## Write Thyra SpatialData
+
+Install `imzy[thyra]` on Python 3.12 through 3.14 to write a Thyra SpatialData `.zarr` store from any imzy
+reader that provides raster coordinates and spectra.
+
+```python
+from imzy import IMZMLReader, write_thyra
+
+with IMZMLReader("sample.imzML") as reader:
+    output = write_thyra(reader, "converted.zarr", dataset_id="sample")
+```
+
+The writer uses the reader's current selection and its X and Y pixel size. Supply `pixel_size=(x_um, y_um)`
+if the pitch is unknown or needs an override. Thyra streams spectra onto a shared axis of the source m/z values
+and writes each nonempty z plane as a separate table. It sums spectra that share a raster position and omits
+pixels with zero signal. The adapter exports the m/z spectra exposed by imzy, including collapsed spectra for
+ion mobility readers. The destination must be new.
+
 ## Finalization and skipped spectra
 
 Always close the writer, preferably with a context manager. Closing finalizes XML and binary metadata and moves

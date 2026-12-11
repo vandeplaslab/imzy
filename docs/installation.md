@@ -16,8 +16,9 @@ python -m pip install imzy
 | --- | --- | --- |
 | HDF5 | `pip install "imzy[hdf5]"` | Export and read HDF5 centroid/normalization stores; read TOFWERK files |
 | Zarr | `pip install "imzy[zarr]"` | Read Thyra stores, export and read Zarr centroid stores |
+| Thyra writer | `pip install "imzy[thyra]"` | Write Thyra SpatialData stores on Python 3.12 through 3.14 |
 | Plotting | `pip install "imzy[plot]"` | Plot examples with Matplotlib |
-| All | `pip install "imzy[all]"` | All features supported on your Python version |
+| All | `pip install "imzy[all]"` | HDF5, Zarr, and plotting on supported Python versions |
 
 Zarr support requires Python 3.11 or newer and Zarr 3 (`zarr>3,<4`). On Python 3.10, the `all` and `test`
 extras omit Zarr. You can combine extras, for example `pip install "imzy[hdf5,plot]"`.

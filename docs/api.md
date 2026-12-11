@@ -137,6 +137,8 @@ write_imzml(
     spectrum_transform=None, silent=False,
 ) -> Path
 
+write_thyra(reader, output_path, *, dataset_id="msi_dataset", pixel_size=None) -> Path
+
 IMZMLWriter(
     output_path, *, mz_dtype=np.float64, intensity_dtype=np.float32, ibd_mode="auto",
     spectrum_type="centroid", polarity=None, coordinate_origin="one", on_error="error",
@@ -146,6 +148,9 @@ IMZMLWriter(
 
 `write_imzml()` returns the output `.imzML` path. `IMZMLWriter.from_reader()` accepts the same parameters
 and returns the same result. The manual constructor returns a writer; always close it or use a context manager.
+
+`write_thyra()` returns the path of a new `.zarr` store and leaves the reader open. Install `imzy[thyra]` to
+enable it. See [Writing Thyra SpatialData](writing.md#write-thyra-spatialdata).
 
 - `ibd_mode`: `"auto"`, `"continuous"`, or `"processed"`. Auto selects continuous for profile and processed for centroid.
 - `spectrum_type`: `"centroid"` or `"profile"`; reader conversion additionally accepts `"auto"`.

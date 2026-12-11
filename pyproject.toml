@@ -113,6 +113,7 @@ zarr = [
     "dask; python_version >= '3.11'",
 ]
 hdf5 = ["h5py", "hdf5plugin", "backports.zstd; python_version < '3.14'"]
+thyra = ["thyra>=4.10,<5; python_version >= '3.12' and python_version < '3.15'"]
 all = ["imzy[hdf5]", "imzy[zarr]", "imzy[plot]"]
 test = [
     "imzy[all]",
