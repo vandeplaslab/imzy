@@ -137,7 +137,7 @@ write_imzml(
     spectrum_transform=None, silent=False,
 ) -> Path
 
-write_thyra(reader, output_path, *, dataset_id="msi_dataset", pixel_size=None) -> Path
+write_thyra(reader, output_path, *, dataset_id="msi_dataset", pixel_size=None, drop_negative=False) -> Path
 
 IMZMLWriter(
     output_path, *, mz_dtype=np.float64, intensity_dtype=np.float32, ibd_mode="auto",

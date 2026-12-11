@@ -74,6 +74,12 @@ jobs:
           import subprocess
           subprocess.run(["uv", "pip", "install", glob.glob("wheelhouse/*.whl")[0] + "[test]"], check=True)
 
+      - name: Install Thyra writer extra
+        if: matrix.platform.name == 'linux-x86_64' && matrix.python-version == '3.14'
+        run: |
+          wheel=(wheelhouse/*.whl)
+          env -u UV_CONFIG_FILE uv pip install "${wheel[0]}[test,thyra]"
+
       # pytsf is the macOS Bruker .d backend; it is built from git, so skip the wheel-only uv config here
       - name: Install pytsf
         if: runner.os == 'macOS'

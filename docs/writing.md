@@ -68,6 +68,13 @@ and writes each nonempty z plane as a separate table. It sums spectra that share
 pixels with zero signal. The adapter exports the m/z spectra exposed by imzy, including collapsed spectra for
 ion mobility readers. The destination must be new.
 
+The root `coordinate_systems.global.coordinate_offsets_px` attribute records the source coordinates of grid
+position zero. Add its z offset to the table's z suffix to recover the source plane number. A manual pixel
+pitch override is identified as such in the output provenance.
+
+Thyra stores nonnegative intensities. The writer rejects negative values by default. Pass `drop_negative=True`
+to let Thyra discard those values. Pixels left with no signal are omitted.
+
 ## Finalization and skipped spectra
 
 Always close the writer, preferably with a context manager. Closing finalizes XML and binary metadata and moves

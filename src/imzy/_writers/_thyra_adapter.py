@@ -9,6 +9,7 @@ import numpy as np
 from thyra.core.base_extractor import MetadataExtractor
 from thyra.core.base_reader import BaseMSIReader
 from thyra.core.mass_axis import DEFAULT_MAX_MASS_AXIS_LENGTH, MassAxisAccumulator
+from thyra.errors import ConversionRefused
 from thyra.metadata.types import ComprehensiveMetadata, EssentialMetadata
 
 from imzy._readers.imzml import IMZMLReader
@@ -21,9 +22,12 @@ if ty.TYPE_CHECKING:
 class ImzyThyraReader(BaseMSIReader):
     """Borrow an imzy reader and expose its raster and spectra to Thyra."""
 
-    def __init__(self, reader: BaseReader, *, pixel_size: tuple[float, float] | None = None) -> None:
+    def __init__(
+        self, reader: BaseReader, *, pixel_size: tuple[float, float] | None = None, drop_negative: bool = False
+    ) -> None:
         super().__init__(reader.path, max_mass_axis_length=DEFAULT_MAX_MASS_AXIS_LENGTH)
         self._reader = reader
+        self._drop_negative = drop_negative
         pitch = (reader.x_pixel_size, reader.y_pixel_size) if pixel_size is None else pixel_size
         if len(pitch) != 2 or not all(np.isfinite(value) and value > 0 for value in pitch):
             raise ValueError("pixel_size must provide two positive finite lengths in micrometers.")
@@ -38,8 +42,13 @@ class ImzyThyraReader(BaseMSIReader):
         if not np.array_equal(xyz, self.coordinates):
             raise ValueError("Thyra export requires integer raster coordinates.")
         origin = int(_resolve_reader_coordinate_origin(reader, "auto") == "one")
+        first_z = int(self.coordinates[:, 2].min())
+        self.coordinate_offsets = (origin, origin, first_z)
+        if isinstance(reader, IMZMLReader):
+            x_base, y_base, z_base = reader.source_coordinate_base
+            self.coordinate_offsets = (x_base, y_base, first_z - 1 + z_base if z_base is not None else 0)
         self.coordinates[:, :2] -= origin
-        self.coordinates[:, 2] -= self.coordinates[:, 2].min()
+        self.coordinates[:, 2] -= first_z
         if np.any(self.coordinates < 0):
             raise ValueError("Thyra export requires nonnegative raster coordinates after origin conversion.")
 
@@ -73,11 +82,16 @@ class ImzyThyraReader(BaseMSIReader):
 
     def iter_spectra(self) -> ty.Generator[tuple[tuple[int, int, int], np.ndarray, np.ndarray], None, None]:
         """Yield the selected spectra in raster coordinates with measured intensities."""
-        with self._reader._disable_auto_profile():
+        with self._reader._enable_faster_iter():
             spectra = self._reader.spectra_iter(silent=True)
             for (x, y, z), (mz, intensity) in zip(self.coordinates, spectra, strict=True):
                 coords = int(x), int(y), int(z)
-                yield coords, np.asarray(mz, dtype=np.float64), np.asarray(intensity, dtype=np.float64)
+                values = np.asarray(intensity, dtype=np.float64)
+                if not self._drop_negative and np.any(values < 0):
+                    raise ConversionRefused(
+                        f"Negative intensities at output pixel {coords}. Pass drop_negative=True to discard them."
+                    )
+                yield coords, np.asarray(mz, dtype=np.float64), values
 
     def close(self) -> None:
         """Leave the caller's reader open."""
@@ -103,6 +117,7 @@ class _ImzyMetadataExtractor(MetadataExtractor):
             n_spectra=reader.n_pixels,
             total_peaks=peak_count,
             source_path=str(adapter.data_path.resolve()),
+            coordinate_offsets=adapter.coordinate_offsets,
             spectrum_type="centroid spectrum" if reader.is_centroid else "profile spectrum",
         )
 
