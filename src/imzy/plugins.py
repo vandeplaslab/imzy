@@ -9,6 +9,7 @@ from koyo.typing import PathLike
 from pluggy import PluginManager
 
 from imzy import hookspec
+from imzy._readers import _thyra
 from imzy._readers.bruker import HAS_BAF_BACKEND, _baf, _neoflex, _rapiflex, _tdf, _tsf
 from imzy._readers.imzml import _imzml
 from imzy._readers.phi import _phi
@@ -34,6 +35,7 @@ class ImzyPluginManager(PluginManager):
         # register own plugins
         self.register(_imzml)
         self.register(_scils)
+        self.register(_thyra)
         self.register(_tofwerk)
         self.register(_phi)
         if _tdf is not None:

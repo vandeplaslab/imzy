@@ -7,6 +7,7 @@ from koyo.system import IS_WIN
 from koyo.typing import PathLike
 
 from imzy._readers._base import BaseReader
+from imzy._readers._thyra import ThyraReader
 from imzy._readers.bruker import (
     BAFReader,
     NeoFlexReader,
@@ -38,6 +39,7 @@ __all__ = (
     "SCiLSReader",
     "TDFReader",
     "TSFReader",
+    "ThyraReader",
     "TofwerkReader",
     "WatersReader",
     "get_reader",
