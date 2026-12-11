@@ -54,12 +54,14 @@ __all__ = (
     "SkippedSpectrumWarning",
     "TDFReader",
     "TSFReader",
+    "ThyraReader",
     "TofwerkReader",
     "WatersReader",
     "ZarrCentroidsStore",
     "get_normalizations",
     "get_reader",
     "write_imzml",
+    "write_thyra",
 )
 # Map exported names -> (module, attribute)
 _LAZY_IMPORTS = {
@@ -77,6 +79,7 @@ _LAZY_IMPORTS = {
     "SCiLSReader": ("imzy._readers", "SCiLSReader"),
     "TDFReader": ("imzy._readers", "TDFReader"),
     "TSFReader": ("imzy._readers", "TSFReader"),
+    "ThyraReader": ("imzy._readers", "ThyraReader"),
     "TofwerkReader": ("imzy._readers", "TofwerkReader"),
     "WatersReader": ("imzy._readers", "WatersReader"),
     "get_reader": ("imzy._readers", "get_reader"),
@@ -89,6 +92,7 @@ _LAZY_IMPORTS = {
     "IMZMLWriterWarning": ("imzy._writers", "IMZMLWriterWarning"),
     "SkippedSpectrumWarning": ("imzy._writers", "SkippedSpectrumWarning"),
     "write_imzml": ("imzy._writers", "write_imzml"),
+    "write_thyra": ("imzy._writers", "write_thyra"),
 }
 
 
@@ -123,6 +127,7 @@ if ty.TYPE_CHECKING:
         RapiflexReader,
         SCiLSReader,
         TDFReader,
+        ThyraReader,
         TofwerkReader,
         TSFReader,
         WatersReader,
@@ -134,4 +139,5 @@ if ty.TYPE_CHECKING:
         IMZMLWriterWarning,
         SkippedSpectrumWarning,
         write_imzml,
+        write_thyra,
     )

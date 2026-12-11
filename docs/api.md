@@ -32,6 +32,7 @@ RapiflexReader(path, roi=None)
 WatersReader(path, auto_profile=True, mz_ppm="auto", resolution="auto", enable_ion_mobility=True)
 TofwerkReader(path, auto_profile=True, roi=0, mode="peaks")
 PhiReader(path, auto_profile=True, use_appended_calibration=True, pixel_size=None)
+ThyraReader(path, auto_profile=True, *, table=None, pixel_size=None, scratch_dir=None)
 ```
 
 Each constructor returns its corresponding `BaseReader` subclass.
@@ -54,6 +55,8 @@ TOFWERK `roi` selects the scan sample type (0 = sample, 1 = reference standards)
 or `"profile"`; see [TOFWERK LA-ICP-TOF](usage.md#tofwerk-la-icp-tof).
 PHI `use_appended_calibration` prefers a recalibration appended to the file over the header calibration and
 `pixel_size` overrides the header pixel size; see [PHI ToF-SIMS](usage.md#phi-tof-sims).
+Thyra `table` selects a 2D MS1 table by name. `scratch_dir` sets the parent directory for a temporary spectrum
+index. Use a context manager or `close()` to release the index. See [Thyra SpatialData](usage.md#thyra-spatialdata).
 BAF `mode` selects `"profile"` or `"centroid"` (line) spectra; on first use `baf2sql` writes the
 `analysis.sqlite` cache into the `.d` directory. rapifleX spectra share a linear m/z axis between the
 `Mass Start` and `Mass End` values of the `_info.txt` file.
@@ -134,6 +137,8 @@ write_imzml(
     spectrum_transform=None, silent=False,
 ) -> Path
 
+write_thyra(reader, output_path, *, dataset_id="msi_dataset", pixel_size=None, drop_negative=False) -> Path
+
 IMZMLWriter(
     output_path, *, mz_dtype=np.float64, intensity_dtype=np.float32, ibd_mode="auto",
     spectrum_type="centroid", polarity=None, coordinate_origin="one", on_error="error",
@@ -143,6 +148,9 @@ IMZMLWriter(
 
 `write_imzml()` returns the output `.imzML` path. `IMZMLWriter.from_reader()` accepts the same parameters
 and returns the same result. The manual constructor returns a writer; always close it or use a context manager.
+
+`write_thyra()` returns the path of a new `.zarr` store and leaves the reader open. Install `imzy[thyra]` to
+enable it. See [Writing Thyra SpatialData](writing.md#write-thyra-spatialdata).
 
 - `ibd_mode`: `"auto"`, `"continuous"`, or `"processed"`. Auto selects continuous for profile and processed for centroid.
 - `spectrum_type`: `"centroid"` or `"profile"`; reader conversion additionally accepts `"auto"`.

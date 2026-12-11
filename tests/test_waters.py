@@ -5,9 +5,13 @@ from __future__ import annotations
 import importlib
 import sys
 import types
+import typing as ty
 
 import numpy as np
 import pytest
+
+if ty.TYPE_CHECKING:
+    from imzy._readers.waters._raw import WatersReader
 
 SDK_MODULES = (
     "MassLynxRawReader",
@@ -142,3 +146,26 @@ def test_enable_faster_iter_restores_state(reader, enable_ion_mobility):
         assert not reader.auto_profile
     assert reader.enable_ion_mobility is enable_ion_mobility
     assert reader.auto_profile is True
+
+
+def test_thyra_adapter_collapses_waters_mobility(reader: WatersReader, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("thyra")
+    from imzy._writers._thyra_adapter import ImzyThyraReader
+
+    def read_scan(_function: int, _scan: int) -> tuple[np.ndarray, np.ndarray]:
+        return np.array([200.0, 201.0, 205.0]), np.array([3.0, 4.0, 11.0])
+
+    def read_drift(_function: int, _scan: int, drift: int) -> tuple[np.ndarray, np.ndarray]:
+        if drift == 0:
+            return np.array([200.0, 201.0]), np.array([3.0, 4.0])
+        return np.array([205.0]), np.array([11.0])
+
+    monkeypatch.setattr(reader.data_reader, "ReadScan", read_scan, raising=False)
+    monkeypatch.setattr(reader.data_reader, "ReadDriftScan", read_drift)
+    reader.n_dt_bins = 2
+    spectra = list(ImzyThyraReader(reader).iter_spectra())
+
+    assert len(spectra) == reader.n_pixels
+    np.testing.assert_array_equal(spectra[0][1:], ([200.0, 201.0, 205.0], [3.0, 4.0, 11.0]))
+    assert reader.enable_ion_mobility
+    assert reader.auto_profile

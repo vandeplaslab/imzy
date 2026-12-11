@@ -7,6 +7,7 @@ from imzy._writers._imzml import (
     SkippedSpectrumWarning,
     write_imzml,
 )
+from imzy._writers._thyra import write_thyra
 
 __all__ = (
     "EmptySpectrumWarning",
@@ -14,4 +15,5 @@ __all__ = (
     "IMZMLWriterWarning",
     "SkippedSpectrumWarning",
     "write_imzml",
+    "write_thyra",
 )

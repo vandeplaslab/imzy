@@ -154,3 +154,28 @@ image = reader.get_ion_image(27.0, tol=0.05)
   acquisition header calibration instead.
 - The pixel size is `Raster Size (um) / ImagePixels` from the header; pass `pixel_size=` to override it.
 - `dropped_events` reports how many events were invalid, outside the raster or outside the mass range.
+
+## Thyra SpatialData
+
+Install `imzy[zarr]` to open a local SpatialData `.zarr` store written by [Thyra](https://m4i-imaging-mass-spectrometry.github.io/thyra/output-format/).
+The reader opens one 2D MS1 table at a time. If the store has several eligible tables, pass the name reported
+by `get_reader()` in `table=`. This also selects a slice when Thyra wrote each slice as its own table.
+
+```python
+from imzy import get_reader, write_imzml
+
+with get_reader("sample.zarr", table="msi_dataset_z0") as reader:
+    image = reader.get_ion_image(760.585, ppm=10, silent=True)
+    output = write_imzml(reader, "converted", silent=True)
+```
+
+Pixel coordinates are zero-based raster positions in table order. `pixel_size=(x_um, y_um)` supplies or overrides
+the physical pitch. Pitch is needed for imzML export. Declared centroid spectra return occupied m/z bins. Profile
+spectra and spectra with an unknown representation return the full stored m/z axis, with zeros for unstored bins.
+
+CSC tables support ion-image extraction directly from their stored columns. The first per-pixel spectrum read
+builds a temporary row index in chunks. Allow scratch space for one uncompressed sparse copy. Pass `scratch_dir=`
+to use an existing directory on a different volume. The context manager releases the index when it exits. CSR
+tables already support direct per-pixel reads.
+
+`imzy convert sample.zarr converted` works when the store has one eligible table.

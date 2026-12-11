@@ -82,6 +82,7 @@ Ion extraction expects m/z arrays in ascending order.
 | Bruker BAF (`.d` with `analysis.baf` + `*peaks.sqlite`) | Windows, Linux |
 | Bruker rapifleX (folder with `.dat`, `_info.txt`, `_poslog.txt`) | Windows, macOS, Linux |
 | Waters MassLynx (`.raw`) | Windows |
+| Thyra SpatialData (`.zarr`) | Windows, macOS, Linux (with `imzy[zarr]`) |
 
 Bruker TDF ion mobility data can be read, but imzML export currently writes spectra collapsed to the m/z axis.
 
