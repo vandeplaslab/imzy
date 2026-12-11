@@ -26,6 +26,8 @@ class BrukerBaseReader(BaseReader):
     _rois: list[int] | None = None
     _pixel_size: float | None = None
     _is_centroid: bool | None = None
+    # resolving power used to reprofile centroid spectra when summing (subclasses may override)
+    resolution: int = 50_000
 
     # DLL functions
     _dll_close_func: ty.Callable
@@ -113,7 +115,10 @@ class BrukerBaseReader(BaseReader):
     def get_summed_spectrum(
         self, indices: ty.Iterable[int], scales: np.ndarray | None = None, silent: bool = False
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Sum pixel data to produce summed mass spectrum."""
+        """Sum pixel data to produce summed mass spectrum.
+
+        Centroid spectra are reprofiled onto `mz_x` (using `resolution`) before summing.
+        """
         indices = np.asarray(indices)
         if np.any(indices >= self.n_pixels):
             raise ValueError("You cannot specify indices that are greater than the total number of pixels.")
@@ -121,10 +126,14 @@ class BrukerBaseReader(BaseReader):
             # scales are indexed by pixel index (same as the other readers), not by position in `indices`
             scales = np.ones(self.n_pixels, dtype=np.float32)
 
-        mz_y = np.zeros_like(self.mz_x, dtype=np.float64)
+        mz_x = self.mz_x
+        mz_y = np.zeros_like(mz_x, dtype=np.float64)
         for index in tqdm(indices, disable=silent, total=len(indices), desc="Summing spectra..."):
-            mz_y += self._read_spectrum(index)[1] * scales[index]
-        return self.mz_x, mz_y
+            x, y = self._read_spectrum(index)
+            if y.shape != mz_y.shape:  # centroid spectrum - resample onto the common axis
+                _, y, _ = self._centroid_to_profile(x, y, resolution=self.resolution, mz_grid=mz_x)
+            mz_y += y * scales[index]
+        return mz_x, mz_y
 
     def _read_spectrum(self, index: int) -> tuple[np.ndarray, np.ndarray]:
         raise NotImplementedError("Must implement method")

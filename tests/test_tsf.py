@@ -65,6 +65,24 @@ def test_init(path):
 
 @pytest.mark.skipif(not HAS_BRUKER_BACKEND, reason="Bruker reader requires `pytsf` on macOS.")
 @pytest.mark.parametrize("path", get_tsf_data())
+def test_summed_spectrum_centroid(path):
+    """Centroid-only TSF data must be reprofiled onto `mz_x` instead of failing on shape mismatch."""
+    reader: TSFReader = get_reader(path)
+    reader._is_centroid = True  # bundled example is profile; force the centroid code path
+    indices = np.asarray([0, reader.n_pixels - 1])
+    mz_x, mz_y = reader.get_summed_spectrum(indices, silent=True)
+    assert mz_x.shape == mz_y.shape == reader.mz_x.shape
+    expected = np.zeros_like(mz_x, dtype=np.float64)
+    for index in indices:
+        x, y = reader.read_centroid_spectrum(index)
+        expected += reader._centroid_to_profile(x, y, resolution=reader.resolution, mz_grid=mz_x)[1]
+    np.testing.assert_allclose(mz_y, expected)
+    assert mz_y.sum() > 0
+    reader.close()
+
+
+@pytest.mark.skipif(not HAS_BRUKER_BACKEND, reason="Bruker reader requires `pytsf` on macOS.")
+@pytest.mark.parametrize("path", get_tsf_data())
 def test_to_zarr(path, tmp_path):
     pytest.importorskip("zarr")
     pytest.importorskip("dask.array")
